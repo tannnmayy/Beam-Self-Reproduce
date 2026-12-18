@@ -13,8 +13,14 @@ REVERTED = "mw-reverted"
 
 
 def load(path):
+    rows = []
     with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+        for line in f:
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass  # a blank line, or the last line while explore.py is still writing it
+    return rows
 
 
 def when(text):
