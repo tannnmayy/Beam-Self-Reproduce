@@ -1,3 +1,5 @@
 data/raw/
 __pycache__/
 *.pyc
+# Generated results (re-create them with the commands in the README)
+out/
