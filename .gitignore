@@ -1,5 +1,9 @@
 data/raw/
+# Wikipedia diffs fetched for Phase 5 (real edit text)
+data/diffs/
 __pycache__/
 *.pyc
 # Generated results (re-create them with the commands in the README)
 out/
+# Local design page
+ARCHITECTURE.html
