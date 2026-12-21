@@ -1,0 +1,3 @@
+# Only for agent_judge.py (Google Agent Development Kit)
+-r requirements.txt
+google-adk==2.17.1
