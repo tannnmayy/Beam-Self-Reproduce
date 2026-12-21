@@ -1,0 +1,82 @@
+{
+ "800000-900000": [
+  {
+   "type": 3,
+   "lineNumber": 1,
+   "text": "The river flwsflows north into the lake.",
+   "highlightRanges": [
+    {
+     "start": 10,
+     "length": 4,
+     "type": 1
+    },
+    {
+     "start": 14,
+     "length": 5,
+     "type": 0
+    }
+   ]
+  }
+ ],
+ "800001-900001": [
+  {
+   "type": 1,
+   "lineNumber": 1,
+   "text": "asdfasdf hello this is a test"
+  }
+ ],
+ "800002-900002": [
+  {
+   "type": 1,
+   "lineNumber": 1,
+   "text": "my cat is the mayor lol"
+  }
+ ],
+ "800003-900003": [
+  {
+   "type": 1,
+   "lineNumber": 1,
+   "text": "The bridge was repainted in 2019.<ref>City Report 2019, p. 4</ref>"
+  }
+ ],
+ "800004-900004": [
+  {
+   "type": 3,
+   "lineNumber": 1,
+   "text": "The town has a population of 12,40099,999.",
+   "highlightRanges": [
+    {
+     "start": 29,
+     "length": 6,
+     "type": 1
+    },
+    {
+     "start": 35,
+     "length": 6,
+     "type": 0
+    }
+   ]
+  }
+ ],
+ "800005-900005": [
+  {
+   "type": 2,
+   "lineNumber": 1,
+   "text": "The school was founded in 1921 by a group of local teachers."
+  }
+ ],
+ "800006-900006": [
+  {
+   "type": 1,
+   "lineNumber": 1,
+   "text": "[[Category:Rivers of Exampleland]]"
+  }
+ ],
+ "800007-900007": [
+  {
+   "type": 1,
+   "lineNumber": 1,
+   "text": "Visit besthotels.example for the CHEAPEST rooms in town!!!"
+  }
+ ]
+}
