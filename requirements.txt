@@ -1,3 +1,4 @@
 requests==2.34.2
 apache-beam==2.78.0
 pytest==9.2.0
+openai==3.74.1
