@@ -8,6 +8,6 @@ What my goal from this project is to essentially get to know BEAM as a user and 
 
 ## Status
 - [✓] Step 1: record and explore the two Wikimedia streams
-- [ ] Step 2: a Beam source for the stream
-- [ ] Step 3: label each edit as reverted or not
+- [✓] Step 2: a Beam source for the stream
+- [✓] Step 3: label each edit as reverted or not
 - [ ] Step 4: first results
