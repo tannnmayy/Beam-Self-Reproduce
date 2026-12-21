@@ -8,6 +8,10 @@ keeps the events for one wiki, and writes one JSON object per line:
 Wikimedia closes every connection after 15 minutes, so the script
 reconnects and resumes from the last id it saw (the Last-Event-ID header).
 If the output file already exists, it resumes after the last saved event.
+
+Wikimedia keeps 7 to 31 days of history. With --since and --until (UTC times such
+as 2026-12-20T06:00:00Z) the script replays a past stretch instead, much faster
+than live, and stops when it reaches the end.
 """
 
 import argparse
@@ -67,7 +71,7 @@ def last_saved_id(path):
     return last
 
 
-def record(stream, wiki, minutes, out_path):
+def record(stream, wiki, minutes, out_path, since=None, until=None):
     wiki_field = WIKI_FIELD[stream]
     last_id = last_saved_id(out_path)
     if last_id:
@@ -75,16 +79,18 @@ def record(stream, wiki, minutes, out_path):
 
     stop_at = time.monotonic() + minutes * 60
     seen = kept = bad = connections = 0
+    reached_end = False
 
     with open(out_path, "a", encoding="utf-8") as out:
-        while time.monotonic() < stop_at:
+        while time.monotonic() < stop_at and not reached_end:
             headers = {"User-Agent": USER_AGENT}
             if last_id:
                 headers["Last-Event-ID"] = last_id
+            start = {"since": since} if since and not last_id else None
             connections += 1
             try:
                 with requests.get(BASE_URL + stream, headers=headers,
-                                  stream=True, timeout=(10, 60)) as response:
+                                  params=start, stream=True, timeout=(10, 60)) as response:
                     response.raise_for_status()
                     for event_id, data in read_events(response):
                         seen += 1
@@ -96,6 +102,11 @@ def record(stream, wiki, minutes, out_path):
                             bad += 1
                             continue
                         if event.get(wiki_field) == wiki:
+                            # Only this wiki's events tell us how far we are: the stream also
+                            # carries test events from a second data center, out of order.
+                            if until and event["meta"]["dt"] > until:
+                                reached_end = True
+                                break
                             saved = {
                                 "id": event_id,
                                 "received": datetime.now(timezone.utc).isoformat(),
@@ -125,6 +136,8 @@ def main():
     parser.add_argument("--stream", required=True, choices=sorted(WIKI_FIELD))
     parser.add_argument("--wiki", default="enwiki")
     parser.add_argument("--minutes", type=float, default=30)
+    parser.add_argument("--since", help="replay the past from this UTC time")
+    parser.add_argument("--until", help="stop at this UTC time")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
@@ -132,7 +145,7 @@ def main():
     if folder:
         os.makedirs(folder, exist_ok=True)
     try:
-        record(args.stream, args.wiki, args.minutes, args.out)
+        record(args.stream, args.wiki, args.minutes, args.out, args.since, args.until)
     except KeyboardInterrupt:
         print("\nstopped by you (Ctrl+C); everything received so far is saved")
 
