@@ -343,6 +343,22 @@ def test_googles_decision_model_gives_the_recorded_probabilities(tmp_path, monke
     assert r["A_tokens"] == r["B_tokens"] and r["A_tokens"]["total"] > 0 and r["A_tokens"]["completion"] == 0
 
 
+def test_the_agents_hidden_tokens_can_be_counted(tmp_path, monkeypatch):
+    pytest.importorskip("google.adk", reason="only for the agent: pip install -r requirements-agent.txt")
+    import agent_judge
+    monkeypatch.setenv("GEMINI_API_KEY", "not-a-real-key")
+    meter = token_proxy.start(log=str(tmp_path / "meter.jsonl"), replay=make_judge_fixture.AGENT_RECORDING)
+    args = settings(tmp_path, meter, "agent", model="gemini-3.5-flash-lite", base_url=meter.url, limit=8, batch=1, attempts=1)
+    metrics = agent_judge.run(args)
+    meter.shutdown()
+    rows = judged(args)
+    assert len(rows) == 8 and all(r["llm_usage"] == {} for r in rows.values())     # Beam's handler tells us nothing
+    s = agent_judge.summarize(metrics, log_rows(meter), 8, len(rows))
+    assert s["model_calls"] == s["callback"]["model_calls"] == 16                   # two model calls behind each answer
+    assert s["callback"]["input"] == s["provider"]["input"] > 0
+    assert s["callback"]["output"] == s["provider"]["output"] > 0
+
+
 def test_refusals_are_logged_without_account_details():
     groq = (b'{"error": {"message": "Rate limit reached for model `m` in organization `org_secret1` service tier `on_demand` '
             b'on requests per minute (RPM): Limit 10, Used 10, Requested 1. Please try again in 6s."}}')

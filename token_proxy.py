@@ -33,6 +33,7 @@ import json
 import random
 import re
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -109,6 +110,10 @@ class TokenMeter(ThreadingHTTPServer):
     @property
     def url(self):
         return f"http://127.0.0.1:{self.server_address[1]}"
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):       # a caller that hangs up is nothing special
+            super().handle_error(request, client_address)
 
     def next_request_fails(self):
         with self.lock:

@@ -3,6 +3,7 @@
     python make_judge_fixture.py                       # the made-up edits only
     python make_judge_fixture.py --record qwen3:4b     # also record real answers (needs Ollama)
     python make_judge_fixture.py --record gemini-decision-2     # the same with Google (needs GEMINI_API_KEY)
+    python make_judge_fixture.py --record-agent gemini-3.5-flash-lite     # the agent's model calls (needs google-adk too)
 
 Try the judge offline, without a model, a key or the network (two terminals):
     python token_proxy.py --replay examples/judge_recording.jsonl --log out/demo/meter.jsonl
@@ -13,8 +14,8 @@ Try the judge offline, without a model, a key or the network (two terminals):
 
 Writes examples/judge_sample.jsonl (8 invented edits), examples/judge_diffs.json
 (their diffs, in Wikipedia's format) and, with --record, the model's real answers, which
-the tests replay without any server or key: examples/judge_recording.jsonl (Ollama) or
-examples/decision_recording.jsonl (Google).
+the tests replay without any server or key: examples/judge_recording.jsonl (Ollama),
+examples/decision_recording.jsonl (Google) or examples/agent_recording.jsonl (the agent).
 No real Wikipedia text: real vandalism doesn't belong in a public repository.
 """
 
@@ -39,6 +40,7 @@ EDITS = [
 OLLAMA = ("http://127.0.0.1:11434", "/v1", "decision", None, "examples/judge_recording.jsonl")
 GOOGLE = ("https://generativelanguage.googleapis.com", "/v1beta", "gemini-decision", "GEMINI_API_KEY",
           "examples/decision_recording.jsonl")
+AGENT_RECORDING = "examples/agent_recording.jsonl"
 
 
 def rows():
@@ -64,9 +66,29 @@ def write_cache(folder):
             json.dump(lines, f)
 
 
+def record_agent(model):
+    import tempfile
+    from types import SimpleNamespace
+
+    import agent_judge
+    import token_proxy
+    if os.path.exists(AGENT_RECORDING):
+        os.remove(AGENT_RECORDING)
+    with tempfile.TemporaryDirectory() as folder:
+        write_cache(folder)
+        meter = token_proxy.start(upstream=GOOGLE[0], log=os.path.join(folder, "log.jsonl"), record=AGENT_RECORDING)
+        agent_judge.run(SimpleNamespace(
+            sample="examples/judge_sample.jsonl", model=model, base_url=meter.url, limit=8, skip=0, batch=1, attempts=6,
+            cache=folder, experiment="record", out=os.path.join(folder, "judged")))
+        meter.shutdown()
+    with open(AGENT_RECORDING, encoding="utf-8") as f:
+        print(f"recorded {sum(1 for _ in f)} model calls of the agent in {AGENT_RECORDING}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Make the public Phase 5 test data.")
     parser.add_argument("--record", metavar="MODEL", help="also record real answers from this model")
+    parser.add_argument("--record-agent", metavar="MODEL", help="record the model calls of agent_judge.py")
     parser.add_argument("--cache", metavar="FOLDER", help="also write the diffs as a folder that judge.py --cache can read")
     args = parser.parse_args()
     os.makedirs("examples", exist_ok=True)
@@ -79,6 +101,8 @@ def main():
     if args.cache:
         write_cache(args.cache)
         print("wrote", args.cache)
+    if args.record_agent:
+        record_agent(args.record_agent)
     if not args.record:
         return
 
