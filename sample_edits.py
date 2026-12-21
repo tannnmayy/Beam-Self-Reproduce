@@ -77,6 +77,8 @@ def main():
     parser.add_argument("--reverted", type=int, default=40, help="reverted edits per period and band")
     parser.add_argument("--kept", type=int, default=60, help="kept edits per period, risk 0.3-0.9")
     parser.add_argument("--kept-easy", type=int, default=40, help="kept edits per period, other bands")
+    parser.add_argument("--top-factor", type=int, default=1,
+                        help="take this many times more edits with risk above 0.7 (where alerts are decided)")
     parser.add_argument("--seed", type=int, default=2027)
     args = parser.parse_args()
 
@@ -87,8 +89,9 @@ def main():
     sizes = {}
     for low, high in zip(BAND_EDGES, BAND_EDGES[1:]):
         band = f"{low}-{high}"
-        sizes[("reverted", band)] = args.reverted
-        sizes[("not_reverted", band)] = args.kept if low >= 0.3 and high <= 0.9 else args.kept_easy
+        factor = args.top_factor if low >= 0.7 else 1
+        sizes[("reverted", band)] = factor * args.reverted
+        sizes[("not_reverted", band)] = factor * (args.kept if low >= 0.3 and high <= 0.9 else args.kept_easy)
     sample = stratified_sample(known, sizes, args.seed)
 
     extra = parents_and_titles(args.scores, {r["key"] for r in sample})
