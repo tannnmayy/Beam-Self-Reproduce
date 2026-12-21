@@ -1,0 +1,32 @@
+{
+ "claim": "At the 30% setting, the rule is more precise than Wikimedia's score alone (the 95% range of the gain is above 0) and catches at least as many reverts.",
+ "judge": "gemini-decision-2",
+ "floor": 0.7,
+ "combine": {
+  "constant": -3.549808199133706,
+  "wikimedia": 0.7993832777648043,
+  "llm": 0.6398106868851616
+ },
+ "cuts": [
+  {
+   "recall_target": 0.2,
+   "combined": 0.5536374507424914,
+   "risk": 0.9360388517379761
+  },
+  {
+   "recall_target": 0.3,
+   "combined": 0.37706713364487615,
+   "risk": 0.9067344069480896
+  },
+  {
+   "recall_target": 0.4,
+   "combined": 0.25943528754028145,
+   "risk": 0.8879709839820862
+  },
+  {
+   "recall_target": 0.5,
+   "combined": 0.1663501225971137,
+   "risk": 0.8608381748199463
+  }
+ ]
+}

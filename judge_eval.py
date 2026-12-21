@@ -200,6 +200,7 @@ def fit_combination(rows, steps=4000, rate=0.3):
                 slope[j] += w / mean * (guess - y) * x[j]
         b = [bi - rate * g / len(points) for bi, g in zip(b, slope)]
     combined = lambda r: 1 / (1 + math.exp(-(b[0] + b[1] * logit(r["risk"]) + b[2] * logit(r["llm_probability"]))))  # noqa: E731
+    combined.b = b
     combined.weights = {"wikimedia": round(b[1], 3), "llm": round(b[2], 3)}
     return combined
 
@@ -209,6 +210,12 @@ def alert_precision_recall(rows, alert):
     caught = sum(r["weight"] for r in rows if alert(r) and r["label"] == "reverted")
     reverted = sum(r["weight"] for r in rows if r["label"] == "reverted")
     return (caught / alerts if alerts else 0.0), caught / reverted
+
+
+def strictest_cut(rows, key, alert, recall):
+    """The highest cut at which alert(cut) still catches this share of the reverts."""
+    return next(c for c in sorted({r[key] for r in rows} | {0.0}, reverse=True)
+                if alert_precision_recall(rows, alert(c))[1] >= recall)
 
 
 def combined_cascade(early, late, floor=0.5, targets=(0.2, 0.3, 0.4, 0.5), rounds=600, seed=5):
@@ -229,9 +236,7 @@ def combined_cascade(early, late, floor=0.5, targets=(0.2, 0.3, 0.4, 0.5), round
     for target in targets:
         if target > reachable:
             continue                                 # too many reverts are below the floor
-        cuts = [next(c for c in sorted({r[k] for r in early} | {0.0}, reverse=True)
-                     if alert_precision_recall(early, rule(c))[1] >= target)
-                for k, rule in (("combined", cascade_alert), ("risk", wikimedia_alert))]
+        cuts = [strictest_cut(early, "combined", cascade_alert, target), strictest_cut(early, "risk", wikimedia_alert, target)]
         alerts = (cascade_alert(cuts[0]), wikimedia_alert(cuts[1]))
         ours, theirs = (alert_precision_recall(late, a) for a in alerts)
         groups = defaultdict(list)

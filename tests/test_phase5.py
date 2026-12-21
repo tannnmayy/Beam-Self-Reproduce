@@ -15,6 +15,7 @@ import requests
 from apache_beam.testing.test_pipeline import TestPipeline as BeamTestPipeline
 from apache_beam.testing.util import assert_that, equal_to
 
+import confirm
 import judge
 import make_judge_fixture
 import token_proxy
@@ -165,6 +166,23 @@ def test_combination_learns_which_score_to_trust():
     assert combined.weights["llm"] > 1 > abs(combined.weights["wikimedia"])
     assert min(combined(r) for r in rows if r["label"] == "reverted") > max(
         combined(r) for r in rows if r["label"] == "not_reverted")
+
+
+def test_a_frozen_rule_is_only_applied():
+    # Made-up edits: above risk 0.7, only the LLM tells which ones were reverted.
+    def edits(period):
+        return [{"key": f"{period}-{i}", "period": period, "band": "0.7-0.9", "label": "reverted" if i % 4 == 0 else "not_reverted",
+                 "risk": 0.71 + 0.001 * (i * 7 % 100), "llm_probability": 0.9 if i % 4 == 0 else 0.1, "weight": 1.0,
+                 "llm_model": "m", "llm_usage": {"total": 100}} for i in range(80)]
+    rule = confirm.freeze(edits("early"))
+    before = json.dumps(rule)
+    report = confirm.test(edits("late"), rule, rounds=50)
+    assert json.dumps(rule) == before                                              # testing never changes the rule
+    assert report["claim_holds"] and report["auc_combined_vs_wikimedia"]["ours"] == 1.0
+    at_30 = report["levels"][1]
+    assert at_30["rule"][0] == 1.0 and at_30["wikimedia"][0] < 0.5                 # no false alarms, against many
+    useless = [{**r, "llm_probability": 0.5} for r in edits("late")]            # an LLM that knows nothing
+    assert not confirm.test(useless, rule, rounds=50)["claim_holds"]
 
 
 def test_choose_respects_the_recall_floor():
