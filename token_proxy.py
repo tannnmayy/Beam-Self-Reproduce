@@ -4,12 +4,14 @@
     # then point any OpenAI-style client at http://127.0.0.1:8088/v1
 
 It is not a fake server: every request goes on to the real one, unchanged.
-For each request it writes one log line with the status, the time taken and
-the token counts the server reported, INCLUDING answers the caller later
-throws away (for example when a whole batch is retried). That is "level A",
+For each request it writes one log line with the status, the time taken, the
+token counts the server reported and, for a refused request, which limit it hit.
+Answers the caller later throws away are logged too (for example when a whole
+batch is retried). That is "level A",
 the provider's truth, which Beam itself never shows.
 
-Never logged: prompts, answers, and the Authorization header (your API key).
+Never logged: prompts, answers, error messages (they can name your account) and
+the headers that carry your API key.
 
 One difference from a direct connection: if the caller gives up (a timeout),
 the meter still waits for the server's answer, so it can count the tokens.
@@ -29,6 +31,7 @@ import contextlib
 import hashlib
 import json
 import random
+import re
 import subprocess
 import threading
 import time
@@ -50,8 +53,11 @@ def request_key(body):
 
 
 def read_usage(answer):
-    """Token counts in one shape, for OpenAI-style and native Gemini answers."""
+    """Token counts in one shape, for OpenAI-style and Gemini answers."""
     usage = answer.get("usage") if isinstance(answer, dict) else None
+    if usage and "total_input_tokens" in usage:                  # Gemini's Decisions API
+        return {"prompt": usage["total_input_tokens"], "completion": usage.get("total_output_tokens", 0),
+                "total": usage.get("total_tokens"), "reasoning": usage.get("total_thought_tokens")}
     if usage:
         details = usage.get("completion_tokens_details") or {}
         return {"prompt": usage.get("prompt_tokens"), "completion": usage.get("completion_tokens"),
@@ -61,6 +67,17 @@ def read_usage(answer):
         return {"prompt": meta.get("promptTokenCount"), "completion": meta.get("candidatesTokenCount"),
                 "total": meta.get("totalTokenCount"), "reasoning": meta.get("thoughtsTokenCount")}
     return None
+
+
+def read_limit(content, headers):
+    """Why a request was refused: the limits it hit, and the seconds the server asks us to wait."""
+    text = content.decode("utf-8", "replace")
+    hit = re.findall(r"\bon ([a-z ]+ \([A-Z]+\)): Limit (\d+)", text)                      # Groq, OpenAI
+    hit += zip(re.findall(r'"quotaId":\s*"([^"]+)"', text), re.findall(r'"quotaValue":\s*"(\d+)"', text))   # Gemini
+    delay = re.findall(r'"retryDelay":\s*"([\d.]+)', text)
+    asked = [v for k, v in headers.items() if k.lower() == "retry-after"]
+    seconds = [float(v) for v in asked + delay if re.fullmatch(r"[\d.]+", v)]           # it may also be a date: skip that
+    return {"hit": [f"{name}: {value}" for name, value in hit], "wait_seconds": seconds[0] if seconds else None}
 
 
 def gpu_temperature():
@@ -134,7 +151,11 @@ class _Handler(BaseHTTPRequestHandler):
         row = {"time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                "experiment": self.headers.get("X-Experiment", ""), "path": self.path.split("?")[0],
                "source": source, "status": status, "ms": ms, "waited_ms": waited_ms,
-               "usage": None, "client_gone": False}
+               "usage": None, "refused": None, "client_gone": False,
+               # e.g. {"remaining-requests": "93"}: how much of the provider's limits is left
+               "left": {k.lower()[12:]: v for k, v in headers.items() if k.lower().startswith("x-ratelimit-")}}
+        if status in (429, 503) and source == "upstream":
+            row["refused"] = read_limit(content, headers)
         try:
             row["model"] = json.loads(body).get("model") if body else None
             answer = json.loads(content)
