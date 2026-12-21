@@ -26,7 +26,8 @@ class ConfusionCounts(beam.CombineFn):
     """Count TP / FP / FN / TN per threshold. Works in pieces, then merges.
 
     An edit is an ALERT when risk > threshold (strictly), and a POSITIVE
-    when its label is "reverted".
+    when its label is "reverted". A row may carry a "weight" (Phase 5's
+    sample does: one sampled edit then counts as many); without one it is 1.
     """
 
     def __init__(self, thresholds=THRESHOLDS):
@@ -38,14 +39,15 @@ class ConfusionCounts(beam.CombineFn):
 
     def add_input(self, acc, row):
         positive = row["label"] == "reverted"
-        acc[0] += 1
-        acc[1] += positive
+        weight = row.get("weight", 1)
+        acc[0] += weight
+        acc[1] += weight * positive
         for i, t in enumerate(self.thresholds):
             alert = row["risk"] > t
             base = 2 + 4 * i
             acc[base + (0 if alert and positive else
                         1 if alert else
-                        2 if positive else 3)] += 1
+                        2 if positive else 3)] += weight
         return acc
 
     def merge_accumulators(self, accs):
