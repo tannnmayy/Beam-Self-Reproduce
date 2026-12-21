@@ -7,15 +7,19 @@ Then judge the sample:
     python judge.py --sample out/judge/sample.jsonl --model qwen3:4b \
         --base-url http://127.0.0.1:8088/v1 --experiment main --out out/judge/main
 
-For Gemini, put the key in the environment (never in a file in this repo):
-    python judge.py ... --model gemini-3.1-flash-lite --api-key-env GEMINI_API_KEY \
-        --base-url http://127.0.0.1:8088/v1beta/openai      (meter --upstream https://generativelanguage.googleapis.com)
+For a cloud model, put the key in the environment (never in a file in this repo) and
+point the meter at the provider:
+    Gemini  --upstream https://generativelanguage.googleapis.com    judge: --base-url http://127.0.0.1:8088/v1beta
+    Groq    --upstream https://api.groq.com                         judge: --base-url http://127.0.0.1:8088/openai/v1
 
-Two ways to call the model, on purpose:
-  --engine decision      Beam 2.78's typed decision models: a yes/no question whose
-                         answer is a probability. Our adapter is ChatDecisionModel below.
-  --engine runinference  Beam's RunInference with its OpenAI handler: batches, and
-                         retries a whole batch if one request in it fails.
+Three ways to call a model, on purpose:
+  --engine decision         Beam 2.78's typed decision models: a yes/no question whose
+                            answer is a probability. ChatDecisionModel below asks any
+                            OpenAI-style chat server, one edit at a time.
+  --engine gemini-decision  the same Beam transform with Google's Decisions API, which
+                            returns the probability itself (GeminiDecisionModel below).
+  --engine runinference     Beam's RunInference with its OpenAI handler: batches, and
+                            retries a whole batch if one request in it fails.
 Writes <out>.jsonl (one judged edit per line), <out>.errors.jsonl and
 <out>.metrics.json (everything Beam itself measured).
 """
@@ -37,6 +41,7 @@ from apache_beam.ml.inference.decision import (BooleanAnswer, BooleanQuestion, D
 from apache_beam.options.pipeline_options import PipelineOptions
 
 from diffs import CACHE, FetchDiff
+from token_proxy import read_usage
 
 QUESTION = "will_be_reverted"
 READ = ("You judge edits to English Wikipedia. You get an article title and what one edit changed. "
@@ -47,17 +52,19 @@ SIGNS = ("Common reasons editors undo an edit: vandalism, jokes or insults, test
          "Usually kept: typo and grammar fixes, formatting and link fixes, adding sourced facts, categories, "
          "maintenance by experienced editors. ")
 
-# Two ways to get a probability out of the model:
+ASK = "Will another editor undo this edit within 6 hours?"
+
+# Two ways to get a probability out of a chat model:
 #   yesno   it answers "yes" or "no", and we read how sure it was from the
 #           probabilities of those two words (smooth scores, very few tokens)
 #   number  it writes a score itself (small models only use a handful of values)
 # In both, JSON mode plus "reasoning_effort": "none" keeps Ollama from thinking
 # out loud; with only one of the two, it still thinks and spends the tokens.
+# Other servers differ: use --effort and --max-tokens to change these settings.
 YESNO_SCHEMA = {"type": "json_schema", "json_schema": {"name": "answer", "schema": {
     "type": "object", "properties": {"undo": {"type": "string", "enum": ["yes", "no"]}}, "required": ["undo"]}}}
 ANSWERS = {
-    "yesno": (READ + SIGNS + 'Will another editor undo this edit within 6 hours? '
-              'Answer only with JSON: {"undo": "yes"} or {"undo": "no"}.',
+    "yesno": (READ + SIGNS + ASK + ' Answer only with JSON: {"undo": "yes"} or {"undo": "no"}.',
               {"temperature": 0, "max_tokens": 12, "reasoning_effort": "none", "logprobs": True,
                "top_logprobs": 20, "response_format": YESNO_SCHEMA}),
     "number": (READ + SIGNS + "First say in one short sentence what the edit does and whether it looks like a good "
@@ -128,7 +135,21 @@ def usage_of(completion):
             "reasoning": getattr(details, "reasoning_tokens", None) if details else None}
 
 
-# ------------------------------------------------ way 1: typed decision model
+def read_key(env):
+    """The API key, read on the worker from an environment variable, so it's never saved in the pipeline."""
+    key = os.environ.get(env, "") if env else "not-needed"
+    if not key:
+        raise RuntimeError(f"set the {env} environment variable first")
+    return key
+
+
+def only_yes_no(questions):
+    for question in questions.values():
+        if not isinstance(question, BooleanQuestion):
+            raise TypeError(f"only yes/no questions are supported, not {type(question).__name__}")
+
+
+# ------------------------------------------------ way 1: typed decision models
 
 @dataclass(frozen=True)
 class JudgeResponse(DecisionResponse):
@@ -140,9 +161,8 @@ class JudgeResponse(DecisionResponse):
 class ChatDecisionModel(DecisionModel):
     """Answers yes/no questions with any OpenAI-compatible chat server.
 
-    Works with Ollama, vLLM, Gemini's OpenAI endpoint and others: only the base
-    URL changes. The key is read from an environment variable on the worker, so
-    it is never saved in the pipeline graph.
+    Works with Ollama, vLLM, Groq, Gemini's OpenAI endpoint and others: only the
+    base URL changes.
     """
 
     def __init__(self, model, base_url, api_key_env=None, request_args=None, timeout=120,
@@ -154,10 +174,7 @@ class ChatDecisionModel(DecisionModel):
 
     def __enter__(self):
         from openai import OpenAI
-        key = os.environ.get(self.api_key_env, "") if self.api_key_env else "not-needed"
-        if not key:
-            raise RuntimeError(f"set the {self.api_key_env} environment variable first")
-        self._client = OpenAI(base_url=self.base_url, api_key=key, timeout=self.timeout,
+        self._client = OpenAI(base_url=self.base_url, api_key=read_key(self.api_key_env), timeout=self.timeout,
                               max_retries=self.retries,
                               default_headers={"X-Experiment": self.experiment})
         return self
@@ -171,10 +188,9 @@ class ChatDecisionModel(DecisionModel):
         return {**self.__dict__, "_client": None}    # clients can't be sent to workers
 
     def evaluate(self, state, questions):
+        only_yes_no(questions)
         answers, reasons, usage, reply = {}, {}, {}, None
         for name, question in questions.items():
-            if not isinstance(question, BooleanQuestion):
-                raise TypeError(f"only yes/no questions are supported, not {type(question).__name__}")
             reply = self._client.chat.completions.create(
                 model=self.model, **self.request_args,
                 messages=[{"role": "system", "content": question.instructions},
@@ -186,6 +202,49 @@ class ChatDecisionModel(DecisionModel):
                     usage[kind] = usage.get(kind, 0) + count
         return JudgeResponse(answers=answers, model=reply.model, provider=self.base_url,
                              request_id=reply.id, reasons=reasons, usage=usage)
+
+
+class GeminiDecisionModel(DecisionModel):
+    """Google's Decisions API: yes/no questions in, probabilities out.
+
+    There is no text to parse and there are no output tokens. If Google asks us to
+    slow down, only the refused request waits and is sent again.
+    """
+
+    def __init__(self, model, base_url, api_key_env, timeout=120, retries=6, experiment=""):
+        self.model, self.base_url, self.api_key_env = model, base_url, api_key_env
+        self.timeout, self.retries, self.experiment = timeout, retries, experiment
+        self._session = None
+
+    def __enter__(self):
+        import requests
+        from requests.adapters import HTTPAdapter
+        from urllib3.util import Retry
+        self._session = requests.Session()
+        self._session.headers.update({"x-goog-api-key": read_key(self.api_key_env), "X-Experiment": self.experiment})
+        self._session.mount(self.base_url, HTTPAdapter(max_retries=Retry(    # waits 0, 4, 8, 16 ... seconds
+            total=self.retries, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504),
+            allowed_methods=None, raise_on_status=False)))
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self._session is not None:
+            self._session.close()
+            self._session = None
+
+    def __getstate__(self):
+        return {**self.__dict__, "_session": None}
+
+    def evaluate(self, state, questions):
+        only_yes_no(questions)
+        response = self._session.post(self.base_url + "/decisions", timeout=self.timeout, json={
+            "model": self.model, "input": state["prompt"],
+            "questions": {name: {"type": "noul", "instructions": q.instructions} for name, q in questions.items()}})
+        response.raise_for_status()
+        reply = response.json()
+        return JudgeResponse(answers={name: BooleanAnswer(reply["answers"][name]["noul"]) for name in questions},
+                             model=self.model, provider="gemini-decisions", reasons={name: "" for name in questions},
+                             usage={k: v for k, v in read_usage(reply).items() if v is not None})
 
 
 def decision_row(result):
@@ -205,7 +264,9 @@ def error_row(failed):
 
 def answer_row(element, answer):
     """(key, {"row": [row], "answer": [PredictionResult]}) -> judged rows."""
-    _, groups = element
+    key, groups = element
+    if not groups["answer"]:
+        yield beam.pvalue.TaggedOutput("errors", {"key": key, "error": "no answer: its batch failed on every try"})
     for row, prediction in zip(groups["row"], groups["answer"]):
         row = {k: v for k, v in row.items() if k not in ("prompt", "diff")}
         completion = prediction.inference
@@ -248,9 +309,11 @@ def judge_with_decisions(rows, model, instructions=ANSWERS["yesno"][0]):
 
 def judge_with_runinference(rows, handler, request_args, instructions, answer):
     keyed = rows | "Key rows" >> beam.Map(lambda r: (r["key"], r))
-    answers = (rows | "Prompt per edit" >> beam.Map(lambda r: (r["key"], r["prompt"]))
-               | "RunInference" >> RunInference(KeyedModelHandler(handler),
-                                                inference_args={"system": instructions, **request_args}))
+    # Without exception handling, one batch that fails for good would stop the whole pipeline.
+    answers, _ = (rows | "Prompt per edit" >> beam.Map(lambda r: (r["key"], r["prompt"]))
+                  | "RunInference" >> RunInference(
+                      KeyedModelHandler(handler),
+                      inference_args={"system": instructions, **request_args}).with_exception_handling())
     judged = ({"row": keyed, "answer": answers} | "Join answers" >> beam.CoGroupByKey()
               | "Judged row" >> beam.FlatMap(answer_row, answer).with_outputs("errors", main="judged"))
     return judged.judged, judged.errors
@@ -270,6 +333,9 @@ def metric_rows(result):
 def run(args, beam_args=()):
     instructions, request_args = ANSWERS[args.answer]
     request_args = dict(THINKING if args.thinking else request_args)
+    for name, value in (("reasoning_effort", args.effort), ("max_tokens", args.max_tokens)):
+        if value is not None:
+            request_args[name] = value
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     p = beam.Pipeline(options=PipelineOptions(list(beam_args)))
     rows, unreadable = prepare(p, args.sample, args.cache, args.limit, args.skip)
@@ -277,6 +343,11 @@ def run(args, beam_args=()):
         judged, errors = judge_with_decisions(rows, ChatDecisionModel(
             args.model, args.base_url, args.api_key_env, request_args, args.timeout, args.retries, args.experiment,
             args.answer), instructions)
+    elif args.engine == "gemini-decision":
+        request_args = {}                            # no text is generated, so there's nothing to limit
+        judged, errors = judge_with_decisions(rows, GeminiDecisionModel(
+            args.model, args.base_url, args.api_key_env, args.timeout, args.retries, args.experiment),
+            READ + SIGNS + ASK)
     else:
         # The handler reads OPENAI_API_KEY on the worker; the key is never in the graph.
         os.environ["OPENAI_API_KEY"] = os.environ.get(args.api_key_env or "", "") or "not-needed"
@@ -294,10 +365,10 @@ def run(args, beam_args=()):
     with open(args.out + ".metrics.json", "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=1)
     # The settings of this run, for token_report.py (the key's NAME at most, never the key).
-    kept = ("experiment", "engine", "answer", "model", "base_url", "api_key_env", "thinking", "limit", "skip",
+    kept = ("experiment", "engine", "answer", "model", "base_url", "api_key_env", "thinking", "effort", "limit", "skip",
             "timeout", "retries", "min_batch", "max_batch", "sample")
     with open(args.out + ".run.json", "w", encoding="utf-8") as f:
-        json.dump({**{k: getattr(args, k) for k in kept}, "max_tokens": request_args["max_tokens"]}, f, indent=1)
+        json.dump({**{k: getattr(args, k) for k in kept}, "max_tokens": request_args.get("max_tokens")}, f, indent=1)
     return metrics
 
 
@@ -307,12 +378,14 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--base-url", required=True, help="usually the token meter, http://127.0.0.1:8088/v1")
     parser.add_argument("--api-key-env", help="name of the environment variable holding the key (not the key!)")
-    parser.add_argument("--engine", choices=["decision", "runinference"], default="decision")
+    parser.add_argument("--engine", choices=["decision", "gemini-decision", "runinference"], default="decision")
     parser.add_argument("--experiment", default="main", help="label for the token meter's log")
     parser.add_argument("--answer", choices=sorted(ANSWERS), default="yesno",
                         help="yesno: read the probability of the words yes/no; number: the model writes a score")
     parser.add_argument("--thinking", action="store_true",
                         help="let the model think first (many more tokens; use with --answer number)")
+    parser.add_argument("--effort", help="thinking effort to ask for, e.g. minimal or low (allowed values depend on the model)")
+    parser.add_argument("--max-tokens", type=int, help="most output tokens per answer, thinking included")
     parser.add_argument("--limit", type=int, help="judge only N rows of the sample")
     parser.add_argument("--skip", type=int, default=0, help="start after this many rows (to run in parts)")
     parser.add_argument("--timeout", type=float, default=120)

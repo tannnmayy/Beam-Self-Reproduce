@@ -2,6 +2,7 @@
 
     python make_judge_fixture.py                       # the made-up edits only
     python make_judge_fixture.py --record qwen3:4b     # also record real answers (needs Ollama)
+    python make_judge_fixture.py --record gemini-decision-2     # the same with Google (needs GEMINI_API_KEY)
 
 Try the judge offline, without a model, a key or the network (two terminals):
     python token_proxy.py --replay examples/judge_recording.jsonl --log out/demo/meter.jsonl
@@ -11,8 +12,9 @@ Try the judge offline, without a model, a key or the network (two terminals):
     python token_report.py --meter out/demo/meter.jsonl --runs out/demo/judged
 
 Writes examples/judge_sample.jsonl (8 invented edits), examples/judge_diffs.json
-(their diffs, in Wikipedia's format) and, with --record, examples/judge_recording.jsonl:
-the model's real answers, which the tests replay without any server or key.
+(their diffs, in Wikipedia's format) and, with --record, the model's real answers, which
+the tests replay without any server or key: examples/judge_recording.jsonl (Ollama) or
+examples/decision_recording.jsonl (Google).
 No real Wikipedia text: real vandalism doesn't belong in a public repository.
 """
 
@@ -33,7 +35,10 @@ EDITS = [
     ("Willow River", 1, "[[Category:Rivers of Exampleland]]", None, 0.08, "not_reverted"),
     ("Exampleville", 1, "Visit besthotels.example for the CHEAPEST rooms in town!!!", None, 0.83, "reverted"),
 ]
-MODEL_URL = "http://127.0.0.1:11434"
+# How to reach each kind of model: server, path of its API, judge engine, key, recording
+OLLAMA = ("http://127.0.0.1:11434", "/v1", "decision", None, "examples/judge_recording.jsonl")
+GOOGLE = ("https://generativelanguage.googleapis.com", "/v1beta", "gemini-decision", "GEMINI_API_KEY",
+          "examples/decision_recording.jsonl")
 
 
 def rows():
@@ -61,7 +66,7 @@ def write_cache(folder):
 
 def main():
     parser = argparse.ArgumentParser(description="Make the public Phase 5 test data.")
-    parser.add_argument("--record", metavar="MODEL", help="also record real answers from this Ollama model")
+    parser.add_argument("--record", metavar="MODEL", help="also record real answers from this model")
     parser.add_argument("--cache", metavar="FOLDER", help="also write the diffs as a folder that judge.py --cache can read")
     args = parser.parse_args()
     os.makedirs("examples", exist_ok=True)
@@ -82,15 +87,16 @@ def main():
 
     import judge
     import token_proxy
-    recording = "examples/judge_recording.jsonl"
+    server, path, engine, key_env, recording = GOOGLE if args.record.startswith("gemini-decision") else OLLAMA
     if os.path.exists(recording):
         os.remove(recording)
     with tempfile.TemporaryDirectory() as folder:
         write_cache(folder)
-        meter = token_proxy.start(upstream=MODEL_URL, log=os.path.join(folder, "log.jsonl"), record=recording)
+        meter = token_proxy.start(upstream=server, log=os.path.join(folder, "log.jsonl"), record=recording)
         judge.run(SimpleNamespace(
-            sample="examples/judge_sample.jsonl", model=args.record, base_url=meter.url + "/v1", api_key_env=None,
-            engine="decision", answer="yesno", experiment="record", thinking=False, limit=None, skip=0, timeout=120, retries=2,
+            sample="examples/judge_sample.jsonl", model=args.record, base_url=meter.url + path, api_key_env=key_env,
+            engine=engine, answer="yesno", experiment="record", thinking=False,
+            effort=None, max_tokens=None, limit=None, skip=0, timeout=120, retries=2,
             min_batch=1, max_batch=8, cache=folder, out=os.path.join(folder, "judged")))
         with open(os.path.join(folder, "judged.jsonl"), encoding="utf-8") as f:
             for row in sorted(map(json.loads, f), key=lambda r: r["key"]):
