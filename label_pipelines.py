@@ -114,7 +114,8 @@ class LabelEdits(beam.DoFn):
             return
         box.write(record)
         # Both record kinds carry the edit time, so either can set the deadline.
-        deadline.set(Timestamp(record["edit_time"] + self.hours * 3600))
+        # 1 ms later, because a watermark AT the deadline still allows events from exactly then.
+        deadline.set(Timestamp(record["edit_time"] + self.hours * 3600 + 0.001))
 
         s, r = score.read(), revert.read()
         if s is not None and r is not None:

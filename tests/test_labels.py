@@ -1,4 +1,5 @@
-"""Phase 3 tests: one made-up scenario, checked by all three implementations.
+"""Phase 3 tests: one made-up scenario, checked by all three implementations,
+then random recordings that all three must label the same way.
 
 Window N = 1 hour. The recording "covers" 09:00-13:00 UTC.
 
@@ -16,28 +17,39 @@ Window N = 1 hour. The recording "covers" 09:00-13:00 UTC.
 """
 
 import json
+import random
+import typing
 
 import apache_beam as beam
+import pytest
+from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.testing.test_pipeline import TestPipeline as BeamTestPipeline
+from apache_beam.testing.test_stream import TestStream as BeamTestStream
 from apache_beam.testing.util import assert_that, equal_to
+from apache_beam.transforms.window import TimestampedValue
 
-from labels import is_new_revert, label_edit, to_epoch
-from label_pipelines import build_bounded, build_streaming
+from labels import is_new_revert, label_edit, to_epoch, to_iso
+from label_pipelines import LabelEdits, build_bounded, build_streaming, tag_revert, tag_score
 from label_reference import reference_labels
 
 HOURS = 1
 COVERAGE = (to_epoch("2026-12-18T09:00:00Z"), to_epoch("2026-12-18T13:00:00Z"))
 
 
-def score(wiki, rev, edit_hhmm, risk, published_hhmmss):
-    return {"meta": {"dt": f"2026-12-18T{published_hhmmss}Z"}, "wiki_id": wiki,
-            "revision": {"rev_id": rev, "rev_dt": f"2026-12-18T{edit_hhmm}:00Z"},
+def on_the_day(clock):
+    """"10:05" or "10:05:30" -> a full timestamp."""
+    return f"2026-12-18T{clock}{':00' if len(clock) == 5 else ''}Z"
+
+
+def score(wiki, rev, edited, risk, published):
+    return {"meta": {"dt": on_the_day(published)}, "wiki_id": wiki,
+            "revision": {"rev_id": rev, "rev_dt": on_the_day(edited)},
             "predicted_classification": {"probabilities": {"true": risk}}}
 
 
-def tag(wiki, rev, edit_hhmm, at_hhmm, tags, prior):
-    return {"meta": {"dt": f"2026-12-18T{at_hhmm}:00Z"}, "database": wiki, "rev_id": rev,
-            "rev_timestamp": f"2026-12-18T{edit_hhmm}:00Z",
+def tag(wiki, rev, edited, tagged, tags, prior):
+    return {"meta": {"dt": on_the_day(tagged)}, "database": wiki, "rev_id": rev,
+            "rev_timestamp": on_the_day(edited),
             "tags": tags, "prior_state": {"tags": prior}}
 
 
@@ -132,3 +144,73 @@ def test_streaming_pipeline_replay(tmp_path):
     with BeamTestPipeline() as p:
         rows = build_streaming(p, HOURS, COVERAGE, str(scores_file), str(tags_file))
         assert_that(rows | beam.Map(summary), equal_to(EXPECTED_ENWIKI))
+
+
+# --------------------------------------------------------- any timing, same labels
+
+def random_recording(seed, edits=60):
+    """Invented edits with awkward timing: reverted just before, at or just after the deadline,
+    before the score is published, twice, or never scored; edits outside the coverage; repeated rows.
+
+    Both recordings are in time order, as the real streams are (the streaming pipeline relies on it).
+    """
+    rng = random.Random(seed)
+
+    def clock(epoch):
+        return to_iso(epoch)[11:19]
+
+    scores, tags = [], []
+    for rev in range(1, edits + 1):
+        edited = COVERAGE[0] + 60 * rng.randint(-30, 270)            # 08:30-13:30; coverage is 09:00-13:00
+        row = score("enwiki", rev, clock(edited), round(rng.random(), 3), clock(edited + rng.choice([1, 2, 65, 600])))
+        scores += rng.choice([[row], [row], [row], [row, row], []])
+        for delay in rng.choice([[], [], [5], [1800], [3599], [3600], [3601], [5000], [60, 1200]]):
+            tags.append(tag("enwiki", rev, clock(edited), clock(edited + delay), ["mw-reverted"], []))
+        if rng.random() < 0.3:                                       # a tag that has nothing to do with reverts
+            tags.append(tag("enwiki", rev, clock(edited), clock(edited + rng.randint(1, 7200)), ["mobile edit"], []))
+    return (sorted(scores, key=lambda e: e["meta"]["dt"]), sorted(tags, key=lambda e: e["meta"]["dt"]))
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_random_recordings_get_the_same_labels_everywhere(tmp_path, seed):
+    scores, tags = random_recording(seed)
+    expected = [summary(row) for row in reference_labels(scores, tags, HOURS, COVERAGE)]
+    assert {label for _, label, _ in expected} == {"reverted", "not_reverted", "unknown"}
+    scores_file, tags_file = tmp_path / "s.jsonl", tmp_path / "t.jsonl"
+    write_recording(scores_file, scores)
+    write_recording(tags_file, tags)
+    with BeamTestPipeline() as p:
+        rows = build_bounded(p, str(scores_file), str(tags_file), HOURS, COVERAGE)
+        assert_that(rows | beam.Map(summary), equal_to(expected))
+    with BeamTestPipeline() as p:
+        rows = build_streaming(p, HOURS, COVERAGE, str(scores_file), str(tags_file))
+        assert_that(rows | beam.Map(summary), equal_to(expected))
+
+
+def arrive_out_of_order(seed, events):
+    """(time, element) pairs as a stream where each one arrives up to 30 minutes late.
+
+    The watermark stays honest: it only moves up to the oldest event still to come.
+    """
+    rng = random.Random(seed)
+    arriving = sorted(events, key=lambda e: e[0] + rng.uniform(0, 1800))
+    stream, watermark = BeamTestStream(), 0
+    for i, (time, element) in enumerate(arriving):
+        stream.add_elements([TimestampedValue(element, time)])
+        oldest_to_come = min((t for t, _ in arriving[i + 1:]), default=watermark)
+        if oldest_to_come > watermark and rng.random() < 0.7:
+            watermark = oldest_to_come
+            stream.advance_watermark_to(watermark)
+    return stream.advance_watermark_to_infinity()
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_streaming_labels_do_not_depend_on_arrival_order(seed):
+    scores, tags = random_recording(seed)
+    expected = [summary(row) for row in reference_labels(scores, tags, HOURS, COVERAGE)]
+    events = [(to_epoch(e["meta"]["dt"]), record) for e in scores for record in tag_score(e)]
+    events += [(to_epoch(e["meta"]["dt"]), record) for e in tags for record in tag_revert(e)]
+    with BeamTestPipeline(options=PipelineOptions(streaming=True)) as p:
+        rows = p | arrive_out_of_order(seed, events) | beam.ParDo(LabelEdits(HOURS, COVERAGE)).with_input_types(
+            typing.Tuple[str, typing.Any])
+        assert_that(rows | beam.Map(summary), equal_to(expected))
