@@ -26,11 +26,11 @@ def load_lines(path):
 
 
 def add_tokens(rows):
-    total = Counter()
+    total = dict.fromkeys(("prompt", "completion", "reasoning", "total"), 0)
     for usage in rows:
-        for kind in ("prompt", "completion", "reasoning", "total"):
+        for kind in total:
             total[kind] += (usage or {}).get(kind) or 0
-    return dict(total)
+    return total
 
 
 def report_run(prefix, meter_rows, price_in=0.0, price_out=0.0):
