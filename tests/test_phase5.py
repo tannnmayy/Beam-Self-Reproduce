@@ -22,11 +22,12 @@ import token_report
 from diffs import FetchDiff, format_diff
 from evaluate import ConfusionCounts
 from judge import parse_verdict
-from judge_eval import (choose, combined_cascade, fit_combination, precision_recall, ranking_by_band, reweight,
-                        share_and_tokens)
+from judge_eval import (choose, combined_cascade, compare_ranking, fit_combination, precision_recall, ranking_by_band,
+                        reweight, share_and_tokens)
 from sample_edits import band_of, period_of, stratified_sample
 
 SAMPLE, RECORDING, MODEL = "examples/judge_sample.jsonl", "examples/judge_recording.jsonl", "qwen3:4b"
+GOOGLE_RECORDING, GOOGLE_MODEL = "examples/decision_recording.jsonl", "gemini-decision-2"
 
 
 # ----------------------------------------------------------------- sampling
@@ -188,6 +189,12 @@ def test_ranking_by_band_says_where_the_llm_helps():
     assert (high["band"], high["llm"], high["wikimedia"], high["gain_95"]) == ("0.9-1.0", 1.0, 0.5, (0.5, 0.5))
 
 
+def test_two_judges_are_compared_on_the_same_edits():
+    rows = [{**r, "other": 1 - r["llm_probability"]} for r in band_rows("0.9-1.0", 0.95, llm_is_right=True)]
+    c = compare_ranking(rows, "llm_probability", "other", rounds=20)              # one always right, one always wrong
+    assert (c["ours"], c["theirs"], c["gain"], c["gain_95"]) == (1.0, 0.0, 1.0, (1.0, 1.0))
+
+
 def test_a_smaller_token_budget_reads_fewer_edits():
     rows = band_rows("0.5-0.7", 0.6, llm_is_right=True) + band_rows("0.9-1.0", 0.95, llm_is_right=True)
     rows = [{**r, "combined": r["llm_probability"]} for r in rows]
@@ -237,7 +244,7 @@ def settings(tmp_path, meter, engine, **changes):
     make_judge_fixture.write_cache(cache)
     return SimpleNamespace(**{**dict(
         sample=SAMPLE, model=MODEL, base_url=meter.url + "/v1", api_key_env=None, engine=engine, answer="yesno", experiment=engine,
-        thinking=False, limit=None, skip=0, timeout=30, retries=3, min_batch=1, max_batch=8, cache=str(cache),
+        thinking=False, effort=None, max_tokens=None, limit=None, skip=0, timeout=30, retries=3, min_batch=1, max_batch=8, cache=str(cache),
         out=str(tmp_path / engine)), **changes})
 
 
@@ -292,6 +299,40 @@ def test_a_failed_request_wastes_the_rest_of_its_batch(tmp_path):
     assert r["judged"] == 8 and r["errors"] == 0                    # the pipeline looks perfect...
     assert r["failed"] == {"429 (injected)": 1}
     assert r["answered"] > 8 and r["wasted_tokens"] > 0             # ...but paid for answers it threw away
+
+
+def test_a_batch_that_never_succeeds_is_reported_not_lost(tmp_path):
+    if not os.path.exists(RECORDING):
+        pytest.skip("no recording yet")
+    meter = token_proxy.start(log=str(tmp_path / "meter.jsonl"), replay=RECORDING, fail_nth=(2,))
+    args = settings(tmp_path, meter, "runinference", min_batch=8, max_batch=8, retries=0)          # one try only
+    judge.run(args)
+    meter.shutdown()
+    r = token_report.report_run(args.out, log_rows(meter))
+    assert (r["judged"], r["errors"]) == (0, 8)                     # every edit is accounted for
+    assert r["answered"] == 7 and r["wasted_share"] == 1.0          # seven good answers, all thrown away
+
+
+def test_googles_decision_model_gives_the_recorded_probabilities(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_KEY", "not-a-real-key")
+    meter = token_proxy.start(log=str(tmp_path / "meter.jsonl"), replay=GOOGLE_RECORDING)
+    args = settings(tmp_path, meter, "gemini-decision", model=GOOGLE_MODEL, base_url=meter.url + "/v1beta", api_key_env="TEST_KEY")
+    judge.run(args)
+    meter.shutdown()
+    rows = judged(args)
+    assert len(rows) == 8 and all(0 <= r["llm_probability"] <= 1 for r in rows.values())
+    r = token_report.report_run(args.out, log_rows(meter))
+    assert r["A_tokens"] == r["B_tokens"] and r["A_tokens"]["total"] > 0 and r["A_tokens"]["completion"] == 0
+
+
+def test_refusals_are_logged_without_account_details():
+    groq = (b'{"error": {"message": "Rate limit reached for model `m` in organization `org_secret1` service tier `on_demand` '
+            b'on requests per minute (RPM): Limit 10, Used 10, Requested 1. Please try again in 6s."}}')
+    assert token_proxy.read_limit(groq, {"retry-after": "6"}) == {"hit": ["requests per minute (RPM): 10"], "wait_seconds": 6.0}
+    gemini = (b'[{"error": {"details": [{"violations": [{"quotaId": "RequestsPerMinute-FreeTier", "quotaValue": "15"}]}, '
+              b'{"retryDelay": "34.2s"}]}}]')
+    assert token_proxy.read_limit(gemini, {}) == {"hit": ["RequestsPerMinute-FreeTier: 15"], "wait_seconds": 34.2}
+    assert token_proxy.read_limit(b"busy", {"Retry-After": "Tue, 22 Dec 2026 07:28:00 GMT"}) == {"hit": [], "wait_seconds": None}
 
 
 def test_the_meter_never_logs_keys_or_prompts(tmp_path, meter):
