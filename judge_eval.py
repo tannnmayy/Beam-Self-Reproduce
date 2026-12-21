@@ -16,6 +16,8 @@ it still needs confirming on a new recording):
     with Wikimedia at several recall levels;
   * the same cascade with fewer edits read: what each token budget buys.
 
+With --versus, it also compares this judge with another one on the edits both judged.
+
 Fairness rules:
   * thresholds and ranges are chosen on the EARLY hours only, then scored once
     on the LATE hours;
@@ -149,26 +151,31 @@ def ranking(rows, key):
     return win / (reverted_total * kept_total)
 
 
+def compare_ranking(rows, ours, theirs, rounds=300, seed=3):
+    """How well two scores rank the same edits (AUC), and the 95% range of the
+    difference. A range that includes 0 means: not proven."""
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r["period"], r["band"], r["label"])].append(r)
+    rng, gains = random.Random(seed), []
+    for _ in range(rounds):
+        again = [rng.choice(g) for g in groups.values() for _ in g]
+        gains.append(ranking(again, ours) - ranking(again, theirs))
+    gains.sort()
+    a, b = ranking(rows, ours), ranking(rows, theirs)
+    return {"sampled": len(rows), "ours": round(a, 3), "theirs": round(b, 3), "gain": round(a - b, 3),
+            "gain_95": (round(gains[int(0.025 * rounds)], 3), round(gains[int(0.975 * rounds)], 3))}
+
+
 def ranking_by_band(rows, rounds=300, seed=3):
-    """In each risk band, how well both scores rank the edits (AUC), and the 95%
-    range of the difference. A range that includes 0 means: not proven."""
+    """Where does the LLM know more than Wikimedia's score? One comparison per risk band."""
     out = []
     for band in sorted({r["band"] for r in rows}):
         part = [r for r in rows if r["band"] == band]
-        groups = defaultdict(list)
-        for r in part:
-            groups[(r["period"], r["label"])].append(r)
-        if len({label for _, label in groups}) < 2:
-            continue                                 # ranking needs both outcomes
-        rng, gains = random.Random(seed), []
-        for _ in range(rounds):
-            again = [rng.choice(g) for g in groups.values() for _ in g]
-            gains.append(ranking(again, "llm_probability") - ranking(again, "risk"))
-        gains.sort()
-        llm, wikimedia = ranking(part, "llm_probability"), ranking(part, "risk")
-        out.append({"band": band, "sampled": len(part), "llm": round(llm, 3), "wikimedia": round(wikimedia, 3),
-                    "gain": round(llm - wikimedia, 3),
-                    "gain_95": (round(gains[int(0.025 * rounds)], 3), round(gains[int(0.975 * rounds)], 3))})
+        if len({r["label"] for r in part}) == 2:     # ranking needs both outcomes
+            c = compare_ranking(part, "llm_probability", "risk", rounds, seed)
+            out.append({"band": band, "sampled": c["sampled"], "llm": c["ours"], "wikimedia": c["theirs"],
+                        "gain": c["gain"], "gain_95": c["gain_95"]})
     return out
 
 
@@ -278,11 +285,14 @@ def evaluate_methods(rows):
 
 def render(report):
     pct = lambda x: "n/a" if x is None else f"{100 * x:.1f}%"  # noqa: E731
-    lines = [f"Judged {report['edits_judged']} edits ({report.get('missing', 0)} more had no usable verdict; "
+    lines = [f"Judge: {report.get('model', 'unknown model')}.",
+             f"Judged {report['edits_judged']} edits ({report.get('missing', 0)} more had no usable verdict; "
              f"re-weighted). Recall every method must reach (early hours): "
              f"{pct(report['target_recall'])}.",
              f"Ranking quality (AUC, 0.5 = guessing): Wikimedia {report['auc']['wikimedia']}, "
-             f"LLM {report['auc']['llm']}.", "",
+             f"LLM {report['auc']['llm']}.",
+             *(f"Against {v['model']}, on the {v['sampled']} edits both judged: {v['ours']} vs {v['theirs']}, difference "
+               f"{v['gain']:+.3f} (95% range {v['gain_95'][0]:+.3f} to {v['gain_95'][1]:+.3f})." for v in report.get("versus", [])), "",
              "| Method (chosen on early hours) | Setting | Precision, late (95% range) | Recall, late (95% range) "
              "| LLM reads | Tokens per 1,000 edits |", "|---|---|---|---|---:|---:|"]
     usual = report["wikimedia_usual_late"]
@@ -328,22 +338,31 @@ def render(report):
     return "\n".join(lines) + "\n"
 
 
+def load_judged(paths):
+    rows = []
+    for path in paths:
+        with open(path, encoding="utf-8") as f:
+            rows += [json.loads(line) for line in f if line.strip()]
+    return [r for r in rows if "llm_probability" in r]           # leave out .errors.jsonl rows
+
+
 def main():
     parser = argparse.ArgumentParser(description="Evaluate the LLM judge against Wikimedia's model.")
     parser.add_argument("--judged", required=True, nargs="+")
     parser.add_argument("--sample", required=True, help="the sample that was judged (to find missing edits)")
+    parser.add_argument("--versus", nargs="+", help="judged files of another judge, to compare with")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
-    rows = []
-    for path in args.judged:
-        with open(path, encoding="utf-8") as f:
-            rows += [json.loads(line) for line in f if line.strip()]
-    rows = [r for r in rows if "llm_probability" in r]            # leave out .errors.jsonl rows
+    rows = load_judged(args.judged)
     with open(args.sample, encoding="utf-8") as f:
         sample = [json.loads(line) for line in f if line.strip()]
     missing = len(sample) - len(rows)
     report = evaluate_methods(reweight(rows, sample))
-    report["missing"] = missing
+    report["missing"], report["model"] = missing, rows[0].get("llm_model", "unknown model")
+    if args.versus:
+        others = {r["key"]: r for r in load_judged(args.versus)}
+        both = reweight([{**r, "other": others[r["key"]]["llm_probability"]} for r in rows if r["key"] in others], sample)
+        report["versus"] = [{"model": next(iter(others.values()))["llm_model"], **compare_ranking(both, "llm_probability", "other")}]
     with open(args.out + ".json", "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)
     text = render(report)
