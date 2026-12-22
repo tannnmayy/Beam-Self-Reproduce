@@ -19,13 +19,13 @@ import apache_beam as beam
 from apache_beam.coders import BooleanCoder, PickleCoder
 from apache_beam.io import fileio
 from apache_beam.metrics import Metrics
-from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.transforms import window
 from apache_beam.transforms.timeutil import TimeDomain
 from apache_beam.transforms.userstate import (ReadModifyWriteStateSpec,
                                               TimerSpec, on_timer)
 from apache_beam.utils.timestamp import Timestamp
 
+from beam_options import pipeline_options
 from labels import (coverage_of, label_edit, parse_line, revert_record,
                     score_record, to_iso)
 from wiki_source import EventStreamsSource
@@ -76,67 +76,72 @@ def tag_revert(event):
 
 
 class LabelEdits(beam.DoFn):
-    """Per edit: remember the score and/or revert, decide at the deadline.
+    """Per edit: remember its score and its earliest revert, then decide on a timer.
 
     State (one small box per edit key, kept by the runner):
       score   the score record, once seen
-      revert  the first new-revert record, once seen
+      revert  the earliest new-revert record so far
       done    True once a label was emitted (later duplicates are ignored)
     Timer:
-      deadline  fires when the watermark passes edit time + N hours
+      decide  fires when the watermark has passed the revert, or edit time + N
+              hours if there was none in time. Never decide when an event arrives:
+              an earlier revert may still be on its way until then.
     """
     SCORE = ReadModifyWriteStateSpec("score", PickleCoder())
     REVERT = ReadModifyWriteStateSpec("revert", PickleCoder())
     DONE = ReadModifyWriteStateSpec("done", BooleanCoder())
-    DEADLINE = TimerSpec("deadline", TimeDomain.WATERMARK)
+    DECIDE = TimerSpec("decide", TimeDomain.WATERMARK)
 
     def __init__(self, hours, coverage=(None, None)):
         self.hours = hours
         self.coverage = coverage
-        self.reverted = Metrics.counter("labels", "reverted")
-        self.not_reverted = Metrics.counter("labels", "not_reverted")
-        self.unknown = Metrics.counter("labels", "unknown")
+        self.labels = {name: Metrics.counter("labels", name) for name in ("reverted", "not_reverted", "unknown")}
         self.orphans = Metrics.counter("labels", "orphan_reverts")
         self.duplicates = Metrics.counter("labels", "duplicates_ignored")
 
+    def deadline(self, record):
+        # Both record kinds carry the edit time, so either one is enough.
+        return record["edit_time"] + self.hours * 3600
+
     def process(self, element,
+                now=beam.DoFn.TimestampParam,
                 score=beam.DoFn.StateParam(SCORE),
                 revert=beam.DoFn.StateParam(REVERT),
                 done=beam.DoFn.StateParam(DONE),
-                deadline=beam.DoFn.TimerParam(DEADLINE)):
+                decide=beam.DoFn.TimerParam(DECIDE)):
         key, (kind, record) = element
-        if done.read():
-            self.duplicates.inc()
-            return
         box = score if kind == "score" else revert
-        if box.read() is not None:
+        old = box.read()
+        is_earlier_revert = kind == "revert" and old and record["reverted_at"] < old["reverted_at"]
+        if done.read() or (old and not is_earlier_revert):
             self.duplicates.inc()       # same edit seen twice (e.g. a replayed row)
             return
         box.write(record)
-        # Both record kinds carry the edit time, so either can set the deadline.
-        # 1 ms later, because a watermark AT the deadline still allows events from exactly then.
-        deadline.set(Timestamp(record["edit_time"] + self.hours * 3600 + 0.001))
 
-        s, r = score.read(), revert.read()
-        if s is not None and r is not None:
-            row = label_edit(s, r["reverted_at"], self.hours, self.coverage)
-            if row["label"] == "reverted":
-                self.reverted.inc()
-                done.write(True)        # keep state until the timer, to ignore repeats
-                yield row
+        decide_at = self.deadline(record)
+        if score.read() and revert.read():
+            decide_at = min(decide_at, revert.read()["reverted_at"])
+        # 1 ms later, because a watermark AT a time still allows events from exactly then.
+        # Not before this event's own time: a label dated in the past could be dropped as late.
+        decide.set(max(now, Timestamp(decide_at + 0.001)))
 
-    @on_timer(DEADLINE)
-    def at_deadline(self,
-                    score=beam.DoFn.StateParam(SCORE),
-                    revert=beam.DoFn.StateParam(REVERT),
-                    done=beam.DoFn.StateParam(DONE)):
+    @on_timer(DECIDE)
+    def when_sure(self,
+                  score=beam.DoFn.StateParam(SCORE),
+                  revert=beam.DoFn.StateParam(REVERT),
+                  done=beam.DoFn.StateParam(DONE),
+                  decide=beam.DoFn.TimerParam(DECIDE)):
         s, r = score.read(), revert.read()
-        if s is not None and not done.read():
-            row = label_edit(s, r["reverted_at"] if r else None, self.hours, self.coverage)
-            (self.unknown if row["label"] == "unknown" else self.not_reverted).inc()
-            yield row
-        elif s is None and r is not None:
+        if s is None:
             self.orphans.inc()          # a revert for an edit never scored
+        elif not done.read():
+            row = label_edit(s, r["reverted_at"] if r else None, self.hours, self.coverage)
+            self.labels[row["label"]].inc()
+            yield row
+            if r and r["reverted_at"] <= self.deadline(s):
+                done.write(True)        # decided early: keep the state until the deadline, to ignore repeats
+                decide.set(Timestamp(self.deadline(s) + 0.001))
+                return
         score.clear()
         revert.clear()
         done.clear()
@@ -175,7 +180,7 @@ def main():
     elif args.mode == "bounded":
         parser.error("bounded mode needs --scores and --tags")
 
-    with beam.Pipeline(options=PipelineOptions(beam_args)) as p:
+    with beam.Pipeline(options=pipeline_options(beam_args)) as p:
         if args.mode == "bounded":
             labels = build_bounded(p, args.scores, args.tags, args.hours, coverage)
             (labels

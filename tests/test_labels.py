@@ -26,8 +26,9 @@ from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.testing.test_pipeline import TestPipeline as BeamTestPipeline
 from apache_beam.testing.test_stream import TestStream as BeamTestStream
 from apache_beam.testing.util import assert_that, equal_to
-from apache_beam.transforms.window import TimestampedValue
+from apache_beam.transforms.window import FixedWindows, TimestampedValue
 
+import compare_labels
 from labels import is_new_revert, label_edit, to_epoch, to_iso
 from label_pipelines import LabelEdits, build_bounded, build_streaming, tag_revert, tag_score
 from label_reference import reference_labels
@@ -164,7 +165,7 @@ def random_recording(seed, edits=60):
         edited = COVERAGE[0] + 60 * rng.randint(-30, 270)            # 08:30-13:30; coverage is 09:00-13:00
         row = score("enwiki", rev, clock(edited), round(rng.random(), 3), clock(edited + rng.choice([1, 2, 65, 600])))
         scores += rng.choice([[row], [row], [row], [row, row], []])
-        for delay in rng.choice([[], [], [5], [1800], [3599], [3600], [3601], [5000], [60, 1200]]):
+        for delay in rng.choice([[], [], [5], [1800], [3599], [3600], [3601], [5000], [60, 1200], [3540, 3660]]):
             tags.append(tag("enwiki", rev, clock(edited), clock(edited + delay), ["mw-reverted"], []))
         if rng.random() < 0.3:                                       # a tag that has nothing to do with reverts
             tags.append(tag("enwiki", rev, clock(edited), clock(edited + rng.randint(1, 7200)), ["mobile edit"], []))
@@ -201,10 +202,11 @@ def arrive_out_of_order(seed, events):
         if oldest_to_come > watermark and rng.random() < 0.7:
             watermark = oldest_to_come
             stream.advance_watermark_to(watermark)
-    return stream.advance_watermark_to_infinity()
+    # Past the last deadline first: on a jump straight to the end, assert_that can miss the last rows.
+    return stream.advance_watermark_to(COVERAGE[1] + 6 * 3600).advance_watermark_to_infinity()
 
 
-@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("seed", range(6))
 def test_streaming_labels_do_not_depend_on_arrival_order(seed):
     scores, tags = random_recording(seed)
     expected = [summary(row) for row in reference_labels(scores, tags, HOURS, COVERAGE)]
@@ -214,3 +216,77 @@ def test_streaming_labels_do_not_depend_on_arrival_order(seed):
         rows = p | arrive_out_of_order(seed, events) | beam.ParDo(LabelEdits(HOURS, COVERAGE)).with_input_types(
             typing.Tuple[str, typing.Any])
         assert_that(rows | beam.Map(summary), equal_to(expected))
+
+
+def label_stream(stream, hours=HOURS):
+    """A test stream -> LabelEdits, past every deadline (see arrive_out_of_order)."""
+    stream.advance_watermark_to(COVERAGE[1] + 6 * 3600).advance_watermark_to_infinity()
+    return stream | beam.ParDo(LabelEdits(hours, COVERAGE)).with_input_types(typing.Tuple[str, typing.Any])
+
+
+def at(clock, records):
+    return [TimestampedValue(record, to_epoch(on_the_day(clock))) for record in records]
+
+
+def new_revert(clock):
+    return at(clock, tag_revert(tag("enwiki", 1, "10:00", clock, ["mw-reverted"], [])))
+
+
+@pytest.mark.parametrize("first, second, expected, decided", [
+    ("11:01", "10:59", ("enwiki:1", "reverted", 59.0), "10:59"),     # the first to arrive is after the deadline
+    ("10:20", "10:01", ("enwiki:1", "reverted", 1.0), "10:01"),      # decided right after the revert, not at 11:00
+    ("11:02", "11:01", ("enwiki:1", "not_reverted", None), "11:01"),
+])
+def test_the_earliest_revert_counts_even_if_it_arrives_last(first, second, expected, decided):
+    stream = BeamTestStream().add_elements(at("10:00:02", tag_score(SCORES[0])))
+    stream.add_elements(new_revert(first)).add_elements(new_revert(second))
+    with BeamTestPipeline(options=PipelineOptions(streaming=True)) as p:
+        rows = p | label_stream(stream)
+        assert_that(rows | beam.Map(lambda row, t=beam.DoFn.TimestampParam: (*summary(row), to_iso(float(t))[11:16])),
+                    equal_to([(*expected, decided)]))
+
+
+def test_a_label_is_never_late():
+    # The score comes hours after the revert. A label dated 10:01 would miss its hourly file, closed long ago.
+    stream = BeamTestStream().add_elements(new_revert("10:01")).advance_watermark_to(to_epoch(on_the_day("12:29")))
+    stream.add_elements(at("12:30", tag_score(score("enwiki", 1, "10:00", 0.8, "12:30"))))
+    stream.advance_watermark_to(to_epoch(on_the_day("12:40")))       # the label is decided inside the hour of 12:30
+    with BeamTestPipeline(options=PipelineOptions(streaming=True)) as p:
+        hourly = (p | label_stream(stream, hours=3) | beam.WindowInto(FixedWindows(3600))
+                  | beam.Map(lambda row: (row["key"], row["label"])) | beam.GroupByKey())
+        assert_that(hourly | beam.MapTuple(lambda key, labels: (key, list(labels))), equal_to([("enwiki:1", ["reverted"])]))
+
+
+# ------------------------------------------------------------- comparing outputs
+
+def compare(tmp_path, monkeypatch, capsys, expected, actual):
+    """compare_labels.py on two files -> (its last line, whether it succeeded)"""
+    paths = []
+    for name, rows in (("expected", expected), ("actual", actual)):
+        paths.append(str(tmp_path / f"{name}.jsonl"))
+        if rows is not None:
+            with open(paths[-1], "w", encoding="utf-8") as f:
+                f.writelines(json.dumps(dict(zip(("key", "label", "minutes_to_revert"), row))) + "\n" for row in rows)
+    monkeypatch.setattr("sys.argv", ["compare_labels.py", *paths])
+    error = None
+    try:
+        compare_labels.main()
+    except SystemExit as stop:
+        error = stop.code
+    printed = capsys.readouterr().out.strip().splitlines()
+    return printed[-1] if printed else error, error is None
+
+
+def test_compare_labels(tmp_path, monkeypatch, capsys):
+    a, b, not_a = ("enwiki:1", "reverted", 5.0), ("enwiki:2", "not_reverted", None), ("enwiki:1", "not_reverted", None)
+
+    def outcome(expected, actual):
+        return compare(tmp_path, monkeypatch, capsys, expected, actual)
+
+    assert outcome([a, b], [b, a, a]) == ("MATCH", True)             # a repeated row is fine
+    assert outcome([a, b], [a]) == ("DIFFERENT", False)
+    assert outcome([a], [("enwiki:1", "reverted", 6.0)]) == ("DIFFERENT", False)
+    assert outcome([a], [not_a, a]) == ("DIFFERENT", False)          # two rows for one edit that disagree
+    for files in (([], []), (None, None), ([a], None)):              # empty or missing files
+        message, succeeded = outcome(*files)
+        assert message.startswith("nothing to compare") and not succeeded

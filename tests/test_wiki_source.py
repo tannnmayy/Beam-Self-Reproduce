@@ -3,11 +3,13 @@
 import json
 
 import apache_beam as beam
+from apache_beam.options.pipeline_options import PortableOptions
 # Renamed so pytest does not mistake Beam's TestPipeline class for a test.
 from apache_beam.testing.test_pipeline import TestPipeline as BeamTestPipeline
 from apache_beam.testing.util import assert_that, equal_to
 from apache_beam.utils.timestamp import MAX_TIMESTAMP, Timestamp
 
+from beam_options import A_MONTH, pipeline_options
 from wiki_source import EventStreamsSource, StreamPosition
 
 STREAM = "mediawiki.page_revert_risk_prediction_change.v1"
@@ -82,3 +84,11 @@ def test_pipeline_replay_end_to_end(tmp_path):
 
 def test_position_keeps_the_id():
     assert StreamPosition("abc").last_id == "abc"
+
+
+def test_a_live_run_is_not_cut_off_after_five_minutes():
+    def timeout(*beam_args):
+        return pipeline_options(beam_args).view_as(PortableOptions).job_server_timeout
+
+    assert timeout("--streaming") == A_MONTH                      # Beam 2.78 would stop after 300 s
+    assert timeout("--job_server_timeout=60") == 60               # your own value wins

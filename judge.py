@@ -38,8 +38,8 @@ import apache_beam as beam
 from apache_beam.ml.inference.base import KeyedModelHandler, RunInference
 from apache_beam.ml.inference.decision import (BooleanAnswer, BooleanQuestion, DecisionModel,
                                                DecisionResponse, EvaluateDecisions)
-from apache_beam.options.pipeline_options import PipelineOptions
 
+from beam_options import pipeline_options
 from diffs import CACHE, FetchDiff
 from token_proxy import read_usage
 
@@ -85,13 +85,14 @@ def parse_verdict(text):
     if not match:
         raise ValueError(f"no JSON in the answer: {(text or '')[:80]!r}")
     answer = json.loads(match.group(0))
-    is_score = "probability" not in answer                       # a 0-100 score, so 1 means 1%
-    value = answer.get("score") if is_score else answer["probability"]
+    is_percent = "probability" not in answer                     # a 0-100 score, so 1 means 1%
+    value = answer.get("score") if is_percent else answer["probability"]
     if isinstance(value, str):
-        value = float(value.strip().rstrip("%")) / (100 if value.strip().endswith("%") else 1)
+        is_percent = is_percent or value.strip().endswith("%")
+        value = float(value.strip().rstrip("%"))
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"no probability in the answer: {str(answer)[:80]}")
-    if is_score or 1 < value <= 100:
+    if is_percent or 1 < value <= 100:
         value /= 100                                  # "probability": 85 meant 85%
     if not 0 <= value <= 1:
         raise ValueError(f"probability out of range: {value}")
@@ -337,7 +338,7 @@ def run(args, beam_args=()):
         if value is not None:
             request_args[name] = value
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-    p = beam.Pipeline(options=PipelineOptions(list(beam_args)))
+    p = beam.Pipeline(options=pipeline_options(beam_args))
     rows, unreadable = prepare(p, args.sample, args.cache, args.limit, args.skip)
     if args.engine == "decision":
         judged, errors = judge_with_decisions(rows, ChatDecisionModel(

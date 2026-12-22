@@ -12,8 +12,8 @@ import argparse
 import logging
 
 import apache_beam as beam
-from apache_beam.options.pipeline_options import PipelineOptions
 
+from beam_options import pipeline_options
 from explore import WIKI_FIELD
 from wiki_source import EventStreamsSource
 
@@ -38,8 +38,7 @@ def main():
 
     source = EventStreamsSource(args.stream, args.wiki,
                                 replay_file=args.replay, since=args.since)
-    options = PipelineOptions(beam_args)
-    with beam.Pipeline(options=options) as p:
+    with beam.Pipeline(options=pipeline_options(beam_args)) as p:
         (p
          | "Read stream" >> beam.io.Read(source)
          | "Summarize" >> beam.Map(summarize)

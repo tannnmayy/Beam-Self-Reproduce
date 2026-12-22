@@ -91,6 +91,8 @@ def test_hidden_edits_are_reported_separately(tmp_path):
     ('{"score": 40, "reason": "0-100"}', 0.4),
     ('{"reason": "a typo fix", "score": 1}', 0.01),      # 1 out of 100, not certain
     ('{"score": 0}', 0.0),
+    ('{"score": "85%"}', 0.85),
+    ('{"probability": "0.5%"}', 0.005),
 ])
 def test_verdict_formats(answer, probability):
     assert parse_verdict(answer)[0] == pytest.approx(probability)
@@ -328,7 +330,8 @@ def test_a_batch_that_never_succeeds_is_reported_not_lost(tmp_path):
     meter.shutdown()
     r = token_report.report_run(args.out, log_rows(meter))
     assert (r["judged"], r["errors"]) == (0, 8)                     # every edit is accounted for
-    assert r["answered"] == 7 and r["wasted_share"] == 1.0          # seven good answers, all thrown away
+    # Up to seven good answers, all thrown away. (The failure can cancel one that hasn't started yet.)
+    assert 0 < r["answered"] <= 7 and r["wasted_share"] == 1.0
 
 
 def test_googles_decision_model_gives_the_recorded_probabilities(tmp_path, monkeypatch):

@@ -16,8 +16,9 @@ import logging
 
 import apache_beam as beam
 from apache_beam.metrics import Metrics
-from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.transforms.stats import ApproximateQuantiles
+
+from beam_options import pipeline_options
 
 THRESHOLDS = (0.5, 0.9)
 
@@ -180,7 +181,7 @@ def main():
     args, beam_args = parser.parse_known_args()
 
     raw = args.out + ".raw.jsonl"
-    with beam.Pipeline(options=PipelineOptions(beam_args)) as p:
+    with beam.Pipeline(options=pipeline_options(beam_args)) as p:
         labels = (p
                   | "Read labels" >> beam.io.ReadFromText(args.labels)
                   | "Parse" >> beam.Map(json.loads))

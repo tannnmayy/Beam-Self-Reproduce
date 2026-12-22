@@ -26,8 +26,8 @@ import apache_beam as beam
 from apache_beam.metrics import Metrics
 from apache_beam.ml.inference.agent_development_kit import ADKAgentModelHandler
 from apache_beam.ml.inference.base import KeyedModelHandler, RunInference
-from apache_beam.options.pipeline_options import PipelineOptions
 
+from beam_options import pipeline_options
 from diffs import CACHE, Unreadable, compare, format_diff
 from judge import READ, SIGNS, metric_rows, parse_verdict
 
@@ -106,7 +106,7 @@ def run(args, beam_args=()):
         rows = [json.loads(line) for line in f][args.skip:args.skip + args.limit]
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     agent = EditAgent(args.model, args.base_url, args.sample, args.cache, args.experiment, args.attempts)
-    p = beam.Pipeline(options=PipelineOptions(list(beam_args)))
+    p = beam.Pipeline(options=pipeline_options(beam_args))
     keyed = p | "Sample rows" >> beam.Create(rows) | "Key rows" >> beam.Map(lambda r: (r["key"], r))
     # One agent that fails takes its whole batch with it; without this it would stop the pipeline.
     answers, _ = (keyed | "Question" >> beam.Map(lambda kv: (kv[0], f"How likely is the edit {kv[0]} to be undone?"))
